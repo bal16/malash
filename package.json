@@ -1,13 +1,14 @@
 {
   "name": "malash",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bump": "node scripts/bump.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.1",
