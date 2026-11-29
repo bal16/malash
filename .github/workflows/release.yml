@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign & Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Validate tag & manifest version
+        id: version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          MANIFEST_VERSION=$(node -p "require('./public/manifest.json').version")
+          PKG_VERSION=$(node -p "require('./package.json').version")
+
+          if [ "$TAG_VERSION" != "$MANIFEST_VERSION" ] || [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Version mismatch: tag=$TAG_VERSION, manifest.json=$MANIFEST_VERSION, package.json=$PKG_VERSION"
+            exit 1
+          fi
+
+          echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run tests
+        run: pnpm test
+
+      - name: Build extension
+        run: pnpm build
+
+      - name: Package ZIP & signed CRX
+        env:
+          CRX_PRIVATE_KEY_PEM: ${{ secrets.CRX_PRIVATE_KEY_PEM }}
+        run: |
+          if [ -z "$CRX_PRIVATE_KEY_PEM" ]; then
+            echo "::error::Missing CRX_PRIVATE_KEY_PEM secret"
+            exit 1
+          fi
+
+          mkdir -p out
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$CRX_PRIVATE_KEY_PEM" > "$KEY_FILE"
+
+          VERSION="${{ steps.version.outputs.version }}"
+          pnpm dlx crx3 \
+            -p "$KEY_FILE" \
+            -o "out/malash-${VERSION}.crx" \
+            -z "out/malash-${VERSION}.zip" \
+            -- dist
+
+      - name: Sign Firefox XPI
+        env:
+          AMO_API_KEY: ${{ secrets.AMO_API_KEY }}
+          AMO_API_SECRET: ${{ secrets.AMO_API_SECRET }}
+        run: |
+          if [ -z "$AMO_API_KEY" ] || [ -z "$AMO_API_SECRET" ]; then
+            echo "::error::Missing AMO_API_KEY or AMO_API_SECRET secret"
+            exit 1
+          fi
+
+          VERSION="${{ steps.version.outputs.version }}"
+          pnpm dlx web-ext sign \
+            --source-dir dist \
+            -a out \
+            --api-key="$AMO_API_KEY" \
+            --api-secret="$AMO_API_SECRET" \
+            --channel="unlisted"
+
+          # Normalize filename if web-ext named it after manifest.name (e.g. .malash-*.xpi)
+          XPI_FILE=$(find out -maxdepth 1 -name '*.xpi' | head -n 1)
+          if [ -n "$XPI_FILE" ] && [ "$XPI_FILE" != "out/malash-${VERSION}.xpi" ]; then
+            mv "$XPI_FILE" "out/malash-${VERSION}.xpi"
+          fi
+
+      - name: Generate release notes with git-cliff
+        id: git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "v${{ steps.version.outputs.version }}"
+          body: |
+            ## What's Changed
+
+            ${{ steps.git-cliff.outputs.content }}
+
+            ---
+            **Assets included:**
+            - `malash-${{ steps.version.outputs.version }}.zip` (Source/Web Extension package)
+            - `malash-${{ steps.version.outputs.version }}.crx` (Chrome Extension build)
+            - `malash-${{ steps.version.outputs.version }}.xpi` (Firefox Add-on build)
+          files: |
+            out/*.zip
+            out/*.xpi
+            out/*.crx
